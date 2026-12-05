@@ -4,15 +4,25 @@ import { McpAgent } from "agents/mcp";
 import { z } from "zod";
 import type { Env } from "./types";
 import { GitHubHandler } from "./github-handler";
-import type { Props } from "./utils";
+import { refreshGitHubAccessToken, type Props } from "./utils";
+
+type StoredTokenRecord = {
+  iv: string;
+  ciphertext: string;
+  refresh_iv?: string;
+  refresh_ciphertext?: string;
+  expires_at?: number | null;
+  login: string;
+  name: string | null;
+  linked_at: string;
+};
 
 export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
-  server = new McpServer({ name: "git-mcp", version: "2.1.0" });
+  server = new McpServer({ name: "git-mcp", version: "2.2.0" });
 
   async init() {
     const props = this.props;
-    const accessToken = props?.accessToken;
-    if (!props?.login || !accessToken) {
+    if (!props?.login || !props?.accessToken) {
       throw new Error("GitHub OAuth session is missing its access token. Reconnect this MCP server through GitHub OAuth.");
     }
 
@@ -21,12 +31,6 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
       "X-GitHub-Api-Version": "2022-11-28",
       "User-Agent": "git-mcp",
     };
-
-    const api = async (path: string, init: RequestInit = {}, token = accessToken) =>
-      fetch(`https://api.github.com${path}`, {
-        ...init,
-        headers: { ...headers, Authorization: `Bearer ${token}`, ...(init.headers as Record<string, string> | undefined) },
-      });
 
     const deriveEncryptionKey = async () => {
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(this.env.COOKIE_ENCRYPTION_KEY));
@@ -45,13 +49,181 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
       const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromBase64(record.iv) }, key, fromBase64(record.ciphertext));
       return new TextDecoder().decode(plain);
     };
+
+    const primarySessionKey = (login: string) => `primary-session:${login.toLowerCase()}`;
     const linkedKey = (login: string) => `linked-account:${props.login.toLowerCase()}:${login.toLowerCase()}`;
-    const getLinkedToken = async (login: string) => {
-      if (login.toLowerCase() === props.login.toLowerCase()) return accessToken;
+
+    const envPatFor = (login: string): string | null => {
+      const normalized = login.trim().toUpperCase().replace(/[^A-Z0-9]/g, "_");
+      const envMap = this.env as unknown as Record<string, unknown>;
+      const specific = envMap[`GITHUB_PAT_${normalized}`];
+      if (typeof specific === "string" && specific.trim()) return specific.trim();
+      if (login.toLowerCase() === (this.env.GITHUB_OWNER || "").toLowerCase() && typeof this.env.GITHUB_TOKEN === "string" && this.env.GITHUB_TOKEN.trim()) {
+        return this.env.GITHUB_TOKEN.trim();
+      }
+      return null;
+    };
+
+    let currentPrimaryAccessToken = props.accessToken;
+    let currentPrimaryRefreshToken = props.refreshToken || null;
+    let currentPrimaryExpiresAt = props.expiresAt || null;
+
+    // Seed or hydrate primary session tokens from KV so rotated refresh tokens survive across Durable Object wakes.
+    const loadPrimarySession = async () => {
+      const raw = await this.env.OAUTH_KV.get(primarySessionKey(props.login));
+      if (!raw) {
+        if (currentPrimaryRefreshToken) {
+          const encAccess = await encryptToken(currentPrimaryAccessToken);
+          const encRefresh = await encryptToken(currentPrimaryRefreshToken);
+          await this.env.OAUTH_KV.put(primarySessionKey(props.login), JSON.stringify({
+            ...encAccess,
+            refresh_iv: encRefresh.iv,
+            refresh_ciphertext: encRefresh.ciphertext,
+            expires_at: currentPrimaryExpiresAt,
+            login: props.login,
+            name: props.name || null,
+            linked_at: new Date().toISOString(),
+          } satisfies StoredTokenRecord));
+        }
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw) as StoredTokenRecord;
+        // If props has a newer OAuth grant (different accessToken than stored when fresh), prefer props and update KV.
+        const storedAccess = await decryptToken({ iv: parsed.iv, ciphertext: parsed.ciphertext });
+        const storedRefresh = parsed.refresh_iv && parsed.refresh_ciphertext
+          ? await decryptToken({ iv: parsed.refresh_iv, ciphertext: parsed.refresh_ciphertext })
+          : null;
+        if (currentPrimaryRefreshToken && currentPrimaryRefreshToken !== storedRefresh && (!parsed.expires_at || (currentPrimaryExpiresAt && currentPrimaryExpiresAt > parsed.expires_at))) {
+          const encAccess = await encryptToken(currentPrimaryAccessToken);
+          const encRefresh = await encryptToken(currentPrimaryRefreshToken);
+          await this.env.OAUTH_KV.put(primarySessionKey(props.login), JSON.stringify({
+            ...encAccess,
+            refresh_iv: encRefresh.iv,
+            refresh_ciphertext: encRefresh.ciphertext,
+            expires_at: currentPrimaryExpiresAt,
+            login: props.login,
+            name: props.name || null,
+            linked_at: new Date().toISOString(),
+          } satisfies StoredTokenRecord));
+        } else {
+          currentPrimaryAccessToken = storedAccess;
+          if (storedRefresh) currentPrimaryRefreshToken = storedRefresh;
+          if (parsed.expires_at !== undefined) currentPrimaryExpiresAt = parsed.expires_at;
+        }
+      } catch {
+        // Keep props tokens if KV entry is unreadable.
+      }
+    };
+
+    const refreshPrimaryToken = async (): Promise<string | null> => {
+      await loadPrimarySession();
+      if (!currentPrimaryRefreshToken || !this.env.GITHUB_OAUTH_CLIENT_ID || !this.env.GITHUB_OAUTH_CLIENT_SECRET) {
+        return envPatFor(props.login);
+      }
+      const refreshed = await refreshGitHubAccessToken({
+        client_id: this.env.GITHUB_OAUTH_CLIENT_ID,
+        client_secret: this.env.GITHUB_OAUTH_CLIENT_SECRET,
+        refresh_token: currentPrimaryRefreshToken,
+      });
+      if (!refreshed) return envPatFor(props.login);
+      currentPrimaryAccessToken = refreshed.accessToken;
+      currentPrimaryRefreshToken = refreshed.refreshToken || currentPrimaryRefreshToken;
+      currentPrimaryExpiresAt = refreshed.expiresAt || null;
+      const encAccess = await encryptToken(currentPrimaryAccessToken);
+      const encRefresh = currentPrimaryRefreshToken ? await encryptToken(currentPrimaryRefreshToken) : null;
+      await this.env.OAUTH_KV.put(primarySessionKey(props.login), JSON.stringify({
+        ...encAccess,
+        ...(encRefresh ? { refresh_iv: encRefresh.iv, refresh_ciphertext: encRefresh.ciphertext } : {}),
+        expires_at: currentPrimaryExpiresAt,
+        login: props.login,
+        name: props.name || null,
+        linked_at: new Date().toISOString(),
+      } satisfies StoredTokenRecord));
+      return currentPrimaryAccessToken;
+    };
+
+    const refreshSecondaryToken = async (login: string): Promise<string | null> => {
+      const key = linkedKey(login);
+      const stored = await this.env.OAUTH_KV.get(key);
+      if (!stored) return envPatFor(login);
+      try {
+        const record = JSON.parse(stored) as StoredTokenRecord;
+        if (!record.refresh_iv || !record.refresh_ciphertext || !this.env.GITHUB_OAUTH_CLIENT_ID || !this.env.GITHUB_OAUTH_CLIENT_SECRET) {
+          return envPatFor(login);
+        }
+        const refreshTok = await decryptToken({ iv: record.refresh_iv, ciphertext: record.refresh_ciphertext });
+        const refreshed = await refreshGitHubAccessToken({
+          client_id: this.env.GITHUB_OAUTH_CLIENT_ID,
+          client_secret: this.env.GITHUB_OAUTH_CLIENT_SECRET,
+          refresh_token: refreshTok,
+        });
+        if (!refreshed) return envPatFor(login);
+        const encAccess = await encryptToken(refreshed.accessToken);
+        const encRefresh = refreshed.refreshToken ? await encryptToken(refreshed.refreshToken) : null;
+        await this.env.OAUTH_KV.put(key, JSON.stringify({
+          ...encAccess,
+          ...(encRefresh ? { refresh_iv: encRefresh.iv, refresh_ciphertext: encRefresh.ciphertext } : {}),
+          expires_at: refreshed.expiresAt || null,
+          login: record.login,
+          name: record.name,
+          linked_at: record.linked_at,
+        } satisfies StoredTokenRecord));
+        return refreshed.accessToken;
+      } catch {
+        return envPatFor(login);
+      }
+    };
+
+    const getLinkedToken = async (login: string, forceRefresh = false): Promise<string> => {
+      const isPrimary = login.toLowerCase() === props.login.toLowerCase();
+      if (isPrimary) {
+        await loadPrimarySession();
+        if (forceRefresh || (currentPrimaryExpiresAt && Date.now() >= currentPrimaryExpiresAt - 60_000)) {
+          const refreshed = await refreshPrimaryToken();
+          if (refreshed) return refreshed;
+        }
+        return currentPrimaryAccessToken;
+      }
       const stored = await this.env.OAUTH_KV.get(linkedKey(login));
-      if (!stored) throw new Error(`Account ${login} is not linked. Use github_connect_account first.`);
-      try { return await decryptToken(JSON.parse(stored)); }
-      catch { throw new Error(`Stored token for ${login} could not be decrypted. Reconnect that account.`); }
+      if (!stored) {
+        const pat = envPatFor(login);
+        if (pat) return pat;
+        throw new Error(`Account ${login} is not linked. Use github_connect_account first.`);
+      }
+      try {
+        const record = JSON.parse(stored) as StoredTokenRecord;
+        if (forceRefresh || (record.expires_at && Date.now() >= record.expires_at - 60_000)) {
+          const refreshed = await refreshSecondaryToken(login);
+          if (refreshed) return refreshed;
+        }
+        return await decryptToken({ iv: record.iv, ciphertext: record.ciphertext });
+      } catch {
+        const pat = envPatFor(login);
+        if (pat) return pat;
+        throw new Error(`Stored token for ${login} could not be decrypted. Reconnect that account.`);
+      }
+    };
+
+    const apiForAccount = async (login: string, path: string, init: RequestInit = {}) => {
+      let token = await getLinkedToken(login, false);
+      let res = await fetch(`https://api.github.com${path}`, {
+        ...init,
+        headers: { ...headers, Authorization: `Bearer ${token}`, ...(init.headers as Record<string, string> | undefined) },
+      });
+      if (res.status === 401) {
+        const refreshed = login.toLowerCase() === props.login.toLowerCase()
+          ? await refreshPrimaryToken()
+          : await refreshSecondaryToken(login);
+        if (refreshed && refreshed !== token) {
+          token = refreshed;
+          res = await fetch(`https://api.github.com${path}`, {
+            ...init,
+            headers: { ...headers, Authorization: `Bearer ${token}`, ...(init.headers as Record<string, string> | undefined) },
+          });
+        }
+      }
+      return res;
     };
 
     const repoApiFor = (owner?: string, repo?: string) => {
@@ -61,10 +233,8 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
           targetOwner === "." || targetOwner === ".." || targetRepo === "." || targetRepo === "..") {
         throw new Error("Invalid GitHub owner or repository name.");
       }
-      return async (path: string, init: RequestInit = {}) => {
-        const token = await getLinkedToken(targetOwner);
-        return api(`/repos/${encodeURIComponent(targetOwner)}/${encodeURIComponent(targetRepo)}${path}`, init, token);
-      };
+      return async (path: string, init: RequestInit = {}) =>
+        apiForAccount(targetOwner, `/repos/${encodeURIComponent(targetOwner)}/${encodeURIComponent(targetRepo)}${path}`, init);
     };
 
     const result = (value: unknown) => ({
@@ -186,14 +356,35 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
       if (linkedUserParsed.error) return linkedUserParsed.error;
       const linkedUser = linkedUserParsed.data;
       if (!linkedUserResponse.ok || !linkedUser?.login) return fail(linkedUserResponse.ok ? 502 : linkedUserResponse.status, JSON.stringify(linkedUser ?? { error: "GitHub user response was missing a login." }));
-      if (linkedUser.login.toLowerCase() === props.login.toLowerCase()) {
-        await this.env.OAUTH_KV.delete(key);
-        return fail(400, "This is already the primary authenticated account.");
-      }
+      const expiresIn = Number(data.expires_in);
+      const expiresAt = Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : null;
       const encrypted = await encryptToken(data.access_token);
+      const encryptedRefresh = typeof data.refresh_token === "string" && data.refresh_token ? await encryptToken(data.refresh_token) : null;
+
+      if (linkedUser.login.toLowerCase() === props.login.toLowerCase()) {
+        currentPrimaryAccessToken = data.access_token;
+        if (data.refresh_token) currentPrimaryRefreshToken = data.refresh_token;
+        currentPrimaryExpiresAt = expiresAt;
+        await this.env.OAUTH_KV.put(primarySessionKey(props.login), JSON.stringify({
+          ...encrypted,
+          ...(encryptedRefresh ? { refresh_iv: encryptedRefresh.iv, refresh_ciphertext: encryptedRefresh.ciphertext } : {}),
+          expires_at: expiresAt,
+          login: linkedUser.login,
+          name: linkedUser.name || null,
+          linked_at: new Date().toISOString(),
+        } satisfies StoredTokenRecord));
+        await this.env.OAUTH_KV.delete(key);
+        return result({ status: "primary_refreshed", login: linkedUser.login, name: linkedUser.name || null });
+      }
+
       await this.env.OAUTH_KV.put(linkedKey(linkedUser.login), JSON.stringify({
-        ...encrypted, login: linkedUser.login, name: linkedUser.name || null, linked_at: new Date().toISOString(),
-      }));
+        ...encrypted,
+        ...(encryptedRefresh ? { refresh_iv: encryptedRefresh.iv, refresh_ciphertext: encryptedRefresh.ciphertext } : {}),
+        expires_at: expiresAt,
+        login: linkedUser.login,
+        name: linkedUser.name || null,
+        linked_at: new Date().toISOString(),
+      } satisfies StoredTokenRecord));
       await this.env.OAUTH_KV.delete(key);
       return result({ status: "linked", login: linkedUser.login, name: linkedUser.name || null });
     });
@@ -224,7 +415,7 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
     });
 
     this.server.tool("github_authenticated_user", "Show which GitHub account is authorized for the current MCP OAuth session", {}, async () => {
-      const r = await api("/user"); const j = await readJson(r);
+      const r = await apiForAccount(props.login, "/user"); const j = await readJson(r);
       return j.error ?? result({ login: j.data.login, id: j.data.id, name: j.data.name, email: props.email });
     });
 
@@ -242,12 +433,14 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
       gitignore_template: z.string().max(100).optional(), license_template: z.string().max(100).optional(),
     }, async ({ owner, name, description, private: isPrivate, auto_init, gitignore_template, license_template }) => {
       const targetOwner = owner?.trim() || props.login;
-      let token: string;
-      try { token = await getLinkedToken(targetOwner); }
-      catch (error) { return fail(400, error instanceof Error ? error.message : String(error)); }
       const body = { name, private: isPrivate, auto_init, ...(description !== undefined ? { description } : {}),
         ...(gitignore_template ? { gitignore_template } : {}), ...(license_template ? { license_template } : {}) };
-      const r = await api("/user/repos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, token);
+      let r: Response;
+      try {
+        r = await apiForAccount(targetOwner, "/user/repos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      } catch (error) {
+        return fail(400, error instanceof Error ? error.message : String(error));
+      }
       const j = await readJson(r); if (j.error) return j.error;
       return result({ success: true, owner: j.data.owner?.login, repo: j.data.name, full_name: j.data.full_name,
         private: j.data.private, default_branch: j.data.default_branch, html_url: j.data.html_url, clone_url: j.data.clone_url });
@@ -278,10 +471,9 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
 
       const results = await Promise.all(accounts.map(async login => {
         try {
-          const token = await getLinkedToken(login);
           const repositories: any[] = [];
           for (let page = 1; page <= 100; page++) {
-            const response = await api(`/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&per_page=100&page=${page}&sort=updated&direction=desc`, {}, token);
+            const response = await apiForAccount(login, `/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&per_page=100&page=${page}&sort=updated&direction=desc`);
             const parsed = await readJson(response);
             if (parsed.error) return { account: login, error: parsed.error.content[0].text, repositories };
             const batch = Array.isArray(parsed.data) ? parsed.data : [];
@@ -305,10 +497,12 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
       owner: z.string().trim().min(1).max(100).regex(/^[A-Za-z0-9_.-]+$/),
       repo: z.string().trim().min(1).max(100).regex(/^[A-Za-z0-9_.-]+$/),
     }, async ({ owner, repo }) => {
-      let token: string;
-      try { token = await getLinkedToken(owner); }
-      catch (error) { return fail(400, error instanceof Error ? error.message : String(error)); }
-      const response = await api(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, { method: "DELETE" }, token);
+      let response: Response;
+      try {
+        response = await apiForAccount(owner, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, { method: "DELETE" });
+      } catch (error) {
+        return fail(400, error instanceof Error ? error.message : String(error));
+      }
       if (response.status !== 204) return fail(response.status, await response.text());
       return result({ success: true, deleted: `${owner}/${repo}`, message: "Repository permanently deleted." });
     });
