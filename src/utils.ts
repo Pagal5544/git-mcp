@@ -1,13 +1,5 @@
 /**
  * Constructs an authorization URL for an upstream service.
- *
- * @param {Object} options
- * @param {string} options.upstream_url - The base URL of the upstream service.
- * @param {string} options.client_id - The client ID of the application.
- * @param {string} options.redirect_uri - The redirect URI of the application.
- * @param {string} [options.state] - The state parameter.
- *
- * @returns {string} The authorization URL.
  */
 export function getUpstreamAuthorizeUrl({
 	upstream_url,
@@ -31,17 +23,14 @@ export function getUpstreamAuthorizeUrl({
 	return upstream.href;
 }
 
+export type UpstreamTokenBundle = {
+	accessToken: string;
+	refreshToken?: string | null;
+	expiresAt?: number | null;
+};
+
 /**
- * Fetches an authorization token from an upstream service.
- *
- * @param {Object} options
- * @param {string} options.client_id - The client ID of the application.
- * @param {string} options.client_secret - The client secret of the application.
- * @param {string} options.code - The authorization code.
- * @param {string} options.redirect_uri - The redirect URI of the application.
- * @param {string} options.upstream_url - The token endpoint URL of the upstream service.
- *
- * @returns {Promise<[string, null] | [null, Response]>} A promise that resolves to an array containing the access token or an error response.
+ * Fetches an authorization token (and optional refresh token) from GitHub.
  */
 export async function fetchUpstreamAuthToken({
 	client_id,
@@ -55,7 +44,7 @@ export async function fetchUpstreamAuthToken({
 	client_secret: string;
 	redirect_uri: string;
 	client_id: string;
-}): Promise<[string, null] | [null, Response]> {
+}): Promise<[UpstreamTokenBundle, null] | [null, Response]> {
 	if (!code) {
 		return [null, new Response("Missing code", { status: 400 })];
 	}
@@ -63,6 +52,7 @@ export async function fetchUpstreamAuthToken({
 	const resp = await fetch(upstream_url, {
 		body: new URLSearchParams({ client_id, client_secret, code, redirect_uri }).toString(),
 		headers: {
+			Accept: "application/json",
 			"Content-Type": "application/x-www-form-urlencoded",
 		},
 		method: "POST",
@@ -71,12 +61,65 @@ export async function fetchUpstreamAuthToken({
 		console.log(await resp.text());
 		return [null, new Response("Failed to fetch access token", { status: 500 })];
 	}
-	const body = await resp.formData();
-	const accessToken = body.get("access_token") as string;
-	if (!accessToken) {
-		return [null, new Response("Missing access token", { status: 400 })];
+	const data = (await resp.json()) as {
+		access_token?: string;
+		refresh_token?: string;
+		expires_in?: number | string;
+		error?: string;
+		error_description?: string;
+	};
+	if (!data?.access_token) {
+		return [null, new Response(data?.error_description || data?.error || "Missing access token", { status: 400 })];
 	}
-	return [accessToken, null];
+	const expiresIn = Number(data.expires_in);
+	return [
+		{
+			accessToken: data.access_token,
+			refreshToken: data.refresh_token || null,
+			expiresAt: Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : null,
+		},
+		null,
+	];
+}
+
+/**
+ * Exchanges a GitHub App user refresh_token for a fresh access_token + refresh_token pair.
+ */
+export async function refreshGitHubAccessToken({
+	client_id,
+	client_secret,
+	refresh_token,
+}: {
+	client_id: string;
+	client_secret: string;
+	refresh_token: string;
+}): Promise<UpstreamTokenBundle | null> {
+	const resp = await fetch("https://github.com/login/oauth/access_token", {
+		method: "POST",
+		headers: {
+			Accept: "application/json",
+			"Content-Type": "application/x-www-form-urlencoded",
+		},
+		body: new URLSearchParams({
+			client_id,
+			client_secret,
+			grant_type: "refresh_token",
+			refresh_token,
+		}).toString(),
+	});
+	if (!resp.ok) return null;
+	const data = (await resp.json()) as {
+		access_token?: string;
+		refresh_token?: string;
+		expires_in?: number | string;
+	};
+	if (!data?.access_token) return null;
+	const expiresIn = Number(data.expires_in);
+	return {
+		accessToken: data.access_token,
+		refreshToken: data.refresh_token || refresh_token,
+		expiresAt: Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : null,
+	};
 }
 
 // Context from the auth process, encrypted & stored in the auth token
@@ -86,4 +129,6 @@ export type Props = {
 	name: string;
 	email: string;
 	accessToken: string;
+	refreshToken?: string | null;
+	expiresAt?: number | null;
 };
