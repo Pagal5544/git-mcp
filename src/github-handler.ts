@@ -86,7 +86,7 @@ app.get("/callback", async (c) => {
   }
   if (!oauthReqInfo.clientId) return c.text("Invalid OAuth request data", 400);
 
-  const [accessToken, errResponse] = await fetchUpstreamAuthToken({
+  const [tokenBundle, errResponse] = await fetchUpstreamAuthToken({
     client_id: c.env.GITHUB_OAUTH_CLIENT_ID,
     client_secret: c.env.GITHUB_OAUTH_CLIENT_SECRET,
     code: c.req.query("code"),
@@ -95,12 +95,14 @@ app.get("/callback", async (c) => {
   });
   if (errResponse) return errResponse;
 
+  const { accessToken, refreshToken, expiresAt } = tokenBundle;
+
   try {
     const user = await new Octokit({ auth: accessToken }).rest.users.getAuthenticated();
     const { login, name, email } = user.data;
     const { redirectTo } = await c.env.OAUTH_PROVIDER.completeAuthorization({
       metadata: { label: name || login },
-      props: { accessToken, email, login, name: name || login } as Props,
+      props: { accessToken, refreshToken, expiresAt, email, login, name: name || login } as Props,
       request: oauthReqInfo,
       scope: oauthReqInfo.scope,
       userId: String(login),
