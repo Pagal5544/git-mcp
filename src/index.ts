@@ -116,7 +116,18 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
       }
     };
 
-    const refreshPrimaryToken = async (): Promise<string | null> => {
+    const inFlightRefresh = new Map<string, Promise<string | null>>();
+    const dedupeRefresh = (key: string, fn: () => Promise<string | null>) => {
+      const existing = inFlightRefresh.get(key);
+      if (existing) return existing;
+      const promise = fn().finally(() => {
+        if (inFlightRefresh.get(key) === promise) inFlightRefresh.delete(key);
+      });
+      inFlightRefresh.set(key, promise);
+      return promise;
+    };
+
+    const refreshPrimaryToken = (): Promise<string | null> => dedupeRefresh(`primary:${props.login.toLowerCase()}`, async () => {
       await loadPrimarySession();
       if (!currentPrimaryRefreshToken || !this.env.GITHUB_OAUTH_CLIENT_ID || !this.env.GITHUB_OAUTH_CLIENT_SECRET) {
         return envPatFor(props.login);
@@ -141,9 +152,9 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
         linked_at: new Date().toISOString(),
       } satisfies StoredTokenRecord));
       return currentPrimaryAccessToken;
-    };
+    });
 
-    const refreshSecondaryToken = async (login: string): Promise<string | null> => {
+    const refreshSecondaryToken = (login: string): Promise<string | null> => dedupeRefresh(`secondary:${login.toLowerCase()}`, async () => {
       const key = linkedKey(login);
       const stored = await this.env.OAUTH_KV.get(key);
       if (!stored) return envPatFor(login);
@@ -173,7 +184,7 @@ export class GitMcp extends McpAgent<Env, Record<string, never>, Props> {
       } catch {
         return envPatFor(login);
       }
-    };
+    });
 
     const getLinkedToken = async (login: string, forceRefresh = false): Promise<string> => {
       const isPrimary = login.toLowerCase() === props.login.toLowerCase();
